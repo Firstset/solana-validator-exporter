@@ -76,12 +76,33 @@ pub fn percentile(value: f64, population: &[f64]) -> Option<f64> {
     Some(100.0 * below as f64 / population.len() as f64)
 }
 
-/// Distance from an observed slot, clamped at zero if two sequential RPC reads straddle a slot
-/// boundary and at `i64::MAX` so it is always representable by the Prometheus gauge.
-fn slot_distance(current_slot: u64, observed_slot: u64) -> i64 {
-    current_slot
+/// Slots `observed_slot` is behind `reference_slot`, clamped at zero when it is ahead and at
+/// `i64::MAX` so it is always representable by the Prometheus gauge.
+fn slot_distance(reference_slot: u64, observed_slot: u64) -> i64 {
+    reference_slot
         .saturating_sub(observed_slot)
         .min(i64::MAX as u64) as i64
+}
+
+/// `(highest lastVote, highest rootSlot)` among the staked accounts in `status.current`, or
+/// `None` when there is no such account.
+///
+/// These are the references for the vote/root distances. Taking them from the response
+/// itself keeps the distances independent of how long the response took to arrive: a slot
+/// fetched with a second RPC call is as much newer than the snapshot as `getVoteAccounts`
+/// was slow (about 5 slots per second), which used to read as vote lag.
+///
+/// The maximum is used rather than a high quantile: on mainnet roughly two thirds of the
+/// staked current accounts share the highest `lastVote` and it never exceeds the node's
+/// slot, so it is not an outlier. Unstaked accounts are ignored because anyone can create
+/// one. The median would hide a validator that is 1-2 slots behind the leading group.
+fn reference_slots(status: &RpcVoteAccountStatus) -> Option<(u64, u64)> {
+    status
+        .current
+        .iter()
+        .filter(|info| info.activated_stake > 0)
+        .map(|info| (info.last_vote, info.root_slot))
+        .reduce(|(vote, root), (last_vote, root_slot)| (vote.max(last_vote), root.max(root_slot)))
 }
 
 /// Result of analysing one `getVoteAccounts` snapshot for one vote account.
@@ -89,9 +110,11 @@ fn slot_distance(current_slot: u64, observed_slot: u64) -> i64 {
 pub struct VoteAccountAnalysis {
     /// 1 current, 0 delinquent, -1 not present in the response.
     pub voting_status: i64,
-    /// `current_slot - lastVote`; `None` when the account is not in the response.
+    /// Highest `lastVote` among staked current accounts minus ours, clamped at 0; `None` when
+    /// the account is not in the response or no current account is staked.
     pub vote_distance_slots: Option<i64>,
-    /// `current_slot - rootSlot`; `None` when the account is not in the response.
+    /// Highest `rootSlot` among staked current accounts minus ours, clamped at 0; `None` when
+    /// the account is not in the response or no current account is staked.
     pub root_distance_slots: Option<i64>,
     /// Credits (lamports since Alpenglow) earned in the current epoch; 0 without a current-epoch entry.
     pub epoch_credits: u64,
@@ -112,12 +135,12 @@ pub struct VoteAccountAnalysis {
     pub vote_credit_rank: u32,
 }
 
-/// Analyse `status` for `vote_pubkey` at `current_epoch` / `current_slot`.
+/// Analyse `status` for `vote_pubkey` at `current_epoch`. Nothing here depends on a slot
+/// fetched separately from the snapshot.
 pub fn analyze(
     status: &RpcVoteAccountStatus,
     vote_pubkey: &str,
     current_epoch: u64,
-    current_slot: u64,
 ) -> VoteAccountAnalysis {
     let in_current = status
         .current
@@ -134,8 +157,13 @@ pub fn analyze(
         (None, None) => (VOTING_STATUS_NOT_FOUND, None),
     };
 
-    let vote_distance_slots = ours.map(|info| slot_distance(current_slot, info.last_vote));
-    let root_distance_slots = ours.map(|info| slot_distance(current_slot, info.root_slot));
+    let reference = reference_slots(status);
+    let vote_distance_slots = ours
+        .zip(reference)
+        .map(|(info, (last_vote, _))| slot_distance(last_vote, info.last_vote));
+    let root_distance_slots = ours
+        .zip(reference)
+        .map(|(info, (_, root_slot))| slot_distance(root_slot, info.root_slot));
     let activated_stake = ours.map(|info| info.activated_stake).unwrap_or(0);
     let epoch_credits = ours
         .and_then(|info| current_epoch_credits(info, current_epoch))
@@ -517,7 +545,7 @@ mod tests {
         assert_eq!(current_epoch_credits(&marker, EPOCH), Some(500));
         assert_eq!(latest_epoch_credits(&marker, EPOCH), Some((EPOCH, 500)));
 
-        let analysis = analyze(&status, &marker.vote_pubkey, EPOCH, SLOT);
+        let analysis = analyze(&status, &marker.vote_pubkey, EPOCH);
         assert_eq!(analysis.epoch_credits, 500);
         assert_eq!(analysis.vote_account_epoch, Some(EPOCH));
         assert_eq!(analysis.voting_status, VOTING_STATUS_DELINQUENT);
@@ -536,13 +564,100 @@ mod tests {
         assert_eq!(latest_epoch_credits(&info, EPOCH), Some((EPOCH, 1_000)));
     }
 
+    fn distances(status: &RpcVoteAccountStatus, pubkey: &str) -> (Option<i64>, Option<i64>) {
+        let analysis = analyze(status, pubkey, EPOCH);
+        (analysis.vote_distance_slots, analysis.root_distance_slots)
+    }
+
+    fn account_mut<'a>(
+        status: &'a mut RpcVoteAccountStatus,
+        pubkey: &str,
+    ) -> &'a mut RpcVoteAccountInfo {
+        status
+            .current
+            .iter_mut()
+            .chain(status.delinquent.iter_mut())
+            .find(|info| info.vote_pubkey == pubkey)
+            .unwrap()
+    }
+
+    // Staked current accounts in the fixture (lastVote / rootSlot, last three digits):
+    //   Ours 497 / 465, Big 498 / 466, Small 499 / 467, Slow 490 / 458
+    // => reference 462_000_499 / 462_000_467.
+
     #[test]
-    fn slot_distances_never_go_negative_when_rpc_reads_straddle_a_slot() {
+    fn distances_are_measured_against_the_leading_staked_current_account() {
         let status = fixture();
-        let ours = account(&status, "Ours11111111111111111111111111111111111111111");
-        let analysis = analyze(&status, &ours.vote_pubkey, EPOCH, ours.last_vote - 1);
-        assert_eq!(analysis.vote_distance_slots, Some(0));
-        assert!(analysis.root_distance_slots.unwrap() >= 0);
+        assert_eq!(distances(&status, OURS), (Some(2), Some(2)));
+        assert_eq!(distances(&status, SLOW), (Some(9), Some(9)));
+        // Vote and root references are independent maxima, not one account's pair.
+        let mut status = fixture();
+        account_mut(&mut status, BIG).root_slot = 462_000_470;
+        assert_eq!(distances(&status, OURS), (Some(2), Some(5)));
+    }
+
+    /// Regression test: the distances used to be `getSlot - lastVote` with the slot fetched
+    /// after `getVoteAccounts` returned, so a slow response (150 slots is about 30 s) read
+    /// as vote lag. `analyze` no longer takes a slot, so the distances are a function of the
+    /// snapshot alone, however far the node's slot has moved past it.
+    #[test]
+    fn distances_depend_only_on_the_snapshot() {
+        let status = fixture();
+        let node_slot_after_slow_response = SLOT + 150;
+        assert!(node_slot_after_slow_response - account(&status, OURS).last_vote > 150);
+        assert_eq!(distances(&status, OURS), (Some(2), Some(2)));
+    }
+
+    #[test]
+    fn account_at_or_ahead_of_the_reference_reads_zero() {
+        let status = fixture();
+        assert_eq!(distances(&status, SMALL), (Some(0), Some(0)));
+        // Ahead of every other account: our own values become the reference.
+        let mut status = fixture();
+        let ours = account_mut(&mut status, OURS);
+        ours.last_vote += 100;
+        ours.root_slot += 100;
+        assert_eq!(distances(&status, OURS), (Some(0), Some(0)));
+        // Unstaked and ahead of every staked account: clamped, not negative.
+        let mut status = fixture();
+        let zero = account_mut(&mut status, ZERO);
+        zero.last_vote += 100;
+        zero.root_slot += 100;
+        assert_eq!(distances(&status, ZERO), (Some(0), Some(0)));
+    }
+
+    #[test]
+    fn delinquent_account_is_measured_against_the_current_reference() {
+        let status = fixture();
+        // Stale: lastVote 461_900_000, rootSlot 461_899_968.
+        assert_eq!(distances(&status, STALE), (Some(100_499), Some(100_499)));
+        // A delinquent account never sets the reference, even when it is ahead.
+        let mut status = fixture();
+        account_mut(&mut status, STALE).last_vote = 462_001_000;
+        assert_eq!(distances(&status, OURS), (Some(2), Some(2)));
+    }
+
+    #[test]
+    fn unstaked_current_accounts_do_not_set_the_reference() {
+        let mut status = fixture();
+        let zero = account_mut(&mut status, ZERO);
+        zero.last_vote += 1_000;
+        zero.root_slot += 1_000;
+        assert_eq!(distances(&status, OURS), (Some(2), Some(2)));
+    }
+
+    #[test]
+    fn no_staked_current_account_gives_no_distance() {
+        let mut status = fixture();
+        for info in status.current.iter_mut() {
+            info.activated_stake = 0;
+        }
+        assert_eq!(distances(&status, OURS), (None, None));
+        // Staked delinquent accounts do not count either.
+        assert_eq!(distances(&status, STALE), (None, None));
+        let mut status = fixture();
+        status.current.clear();
+        assert_eq!(distances(&status, STALE), (None, None));
     }
 
     #[test]
@@ -552,7 +667,6 @@ mod tests {
             &status,
             "Stale1111111111111111111111111111111111111111",
             EPOCH,
-            SLOT,
         );
         assert_eq!(analysis.voting_status, VOTING_STATUS_DELINQUENT);
         assert_eq!(analysis.epoch_credits, 0);
@@ -581,13 +695,12 @@ mod tests {
             &status,
             "Ours11111111111111111111111111111111111111111",
             EPOCH,
-            SLOT,
         );
         assert_eq!(analysis.voting_status, VOTING_STATUS_CURRENT);
         assert_eq!(analysis.epoch_credits, 1_000);
         assert_eq!(analysis.activated_stake, 100_000);
-        assert_eq!(analysis.vote_distance_slots, Some(3));
-        assert_eq!(analysis.root_distance_slots, Some(35));
+        assert_eq!(analysis.vote_distance_slots, Some(2));
+        assert_eq!(analysis.root_distance_slots, Some(2));
         assert_eq!(analysis.credits_per_stake, Some(0.01));
         assert_close(analysis.cluster_median_credits_per_stake, 0.0105);
         assert_close(analysis.credits_per_stake_ratio, 0.01 / 0.0105);
@@ -598,14 +711,12 @@ mod tests {
             &status,
             "Small111111111111111111111111111111111111111",
             EPOCH,
-            SLOT,
         );
         assert_eq!(small.credits_percentile, Some(80.0));
         let slow = analyze(
             &status,
             "Slow1111111111111111111111111111111111111111",
             EPOCH,
-            SLOT,
         );
         assert_eq!(slow.credits_percentile, Some(20.0));
     }
@@ -617,7 +728,6 @@ mod tests {
             &status,
             "Zero1111111111111111111111111111111111111111",
             EPOCH,
-            SLOT,
         );
         assert_eq!(zero.voting_status, VOTING_STATUS_CURRENT);
         assert_eq!(zero.epoch_credits, 10);
@@ -631,7 +741,7 @@ mod tests {
     #[test]
     fn unknown_account_is_not_found() {
         let status = fixture();
-        let analysis = analyze(&status, "Nobody", EPOCH, SLOT);
+        let analysis = analyze(&status, "Nobody", EPOCH);
         assert_eq!(analysis.voting_status, VOTING_STATUS_NOT_FOUND);
         assert_eq!(analysis.vote_distance_slots, None);
         assert_eq!(analysis.root_distance_slots, None);
@@ -735,6 +845,8 @@ mod tests {
     const BIG: &str = "Big11111111111111111111111111111111111111111";
     const SMALL: &str = "Small111111111111111111111111111111111111111";
     const SLOW: &str = "Slow1111111111111111111111111111111111111111";
+    const ZERO: &str = "Zero1111111111111111111111111111111111111111";
+    const STALE: &str = "Stale1111111111111111111111111111111111111111";
     const STEADY: &str = "Steady11111111111111111111111111111111111111";
 
     /// Fixture plus a fifth staked account so the windowed population has an odd size.

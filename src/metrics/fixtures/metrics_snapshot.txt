@@ -52,12 +52,12 @@ solana_voting_status{network="solana_mainnet",stage="mainnet",vote_account="Ours
 # HELP solana_slot_time_ms Average slot time in milliseconds measured from recent performance samples; used for every slot/time conversion in this exporter.
 # TYPE solana_slot_time_ms gauge
 solana_slot_time_ms{network="solana_mainnet",stage="mainnet",vote_account="Ours11111111111111111111111111111111111111111"} 200
-# HELP solana_vote_distance_slots Current slot minus the vote account's lastVote, from one getVoteAccounts/getSlot pair on the same RPC node.
+# HELP solana_vote_distance_slots Slots the vote account's lastVote is behind the highest lastVote among staked current vote accounts in the same getVoteAccounts response (0 = voting with the leading validators); independent of RPC latency; absent when the account is not in the response or the fetch failed.
 # TYPE solana_vote_distance_slots gauge
-solana_vote_distance_slots{network="solana_mainnet",stage="mainnet",vote_account="Ours11111111111111111111111111111111111111111"} 3
-# HELP solana_root_distance_slots Current slot minus the vote account's rootSlot, from one getVoteAccounts/getSlot pair on the same RPC node.
+solana_vote_distance_slots{network="solana_mainnet",stage="mainnet",vote_account="Ours11111111111111111111111111111111111111111"} 2
+# HELP solana_root_distance_slots Slots the vote account's rootSlot is behind the highest rootSlot among staked current vote accounts in the same getVoteAccounts response (0 = rooting with the leading validators); independent of RPC latency; absent when the account is not in the response or the fetch failed.
 # TYPE solana_root_distance_slots gauge
-solana_root_distance_slots{network="solana_mainnet",stage="mainnet",vote_account="Ours11111111111111111111111111111111111111111"} 35
+solana_root_distance_slots{network="solana_mainnet",stage="mainnet",vote_account="Ours11111111111111111111111111111111111111111"} 2
 # HELP solana_epoch_credits Credits earned in the current epoch (reward lamports since Alpenglow); 0 if the account has no entry for the current epoch.
 # TYPE solana_epoch_credits gauge
 solana_epoch_credits{network="solana_mainnet",stage="mainnet",vote_account="Ours11111111111111111111111111111111111111111"} 1000
@@ -85,4 +85,7 @@ solana_vote_account_epoch{network="solana_mainnet",stage="mainnet",vote_account=
 # HELP solana_bls_pubkey_registered 1 if the vote account state contains a BLS pubkey (required for admission to the Alpenglow validator set), else 0; polled once per epoch.
 # TYPE solana_bls_pubkey_registered gauge
 solana_bls_pubkey_registered{network="solana_mainnet",stage="mainnet",vote_account="Ours11111111111111111111111111111111111111111"} 1
+# HELP solana_exporter_vote_accounts_fetch_seconds Duration of the last getVoteAccounts call in seconds, whether it succeeded or failed; a warning is logged above 5 s.
+# TYPE solana_exporter_vote_accounts_fetch_seconds gauge
+solana_exporter_vote_accounts_fetch_seconds{network="solana_mainnet",stage="mainnet",vote_account="Ours11111111111111111111111111111111111111111"} 1.25
 # EOF

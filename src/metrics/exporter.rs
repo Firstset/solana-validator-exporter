@@ -65,6 +65,7 @@ pub struct Metrics {
     pub rate_reference_accounts: Family<MetricLabels, Gauge>,
     pub vote_account_epoch: Family<MetricLabels, Gauge>,
     pub bls_pubkey_registered: Family<MetricLabels, Gauge>,
+    pub vote_accounts_fetch_seconds: Family<MetricLabels, FloatGauge>,
 }
 
 impl Metrics {
@@ -107,6 +108,7 @@ impl Metrics {
             rate_reference_accounts: Family::default(),
             vote_account_epoch: Family::default(),
             bls_pubkey_registered: Family::default(),
+            vote_accounts_fetch_seconds: Family::default(),
         }
     }
 
@@ -195,13 +197,13 @@ impl Metrics {
 
         state.registry.register(
             "solana_vote_distance_slots",
-            "Current slot minus the vote account's lastVote, from one getVoteAccounts/getSlot pair on the same RPC node",
+            "Slots the vote account's lastVote is behind the highest lastVote among staked current vote accounts in the same getVoteAccounts response (0 = voting with the leading validators); independent of RPC latency; absent when the account is not in the response or the fetch failed",
             self.vote_distance_slots.clone(),
         );
 
         state.registry.register(
             "solana_root_distance_slots",
-            "Current slot minus the vote account's rootSlot, from one getVoteAccounts/getSlot pair on the same RPC node",
+            "Slots the vote account's rootSlot is behind the highest rootSlot among staked current vote accounts in the same getVoteAccounts response (0 = rooting with the leading validators); independent of RPC latency; absent when the account is not in the response or the fetch failed",
             self.root_distance_slots.clone(),
         );
 
@@ -257,6 +259,12 @@ impl Metrics {
             "solana_bls_pubkey_registered",
             "1 if the vote account state contains a BLS pubkey (required for admission to the Alpenglow validator set), else 0; polled once per epoch",
             self.bls_pubkey_registered.clone(),
+        );
+
+        state.registry.register(
+            "solana_exporter_vote_accounts_fetch_seconds",
+            "Duration of the last getVoteAccounts call in seconds, whether it succeeded or failed; a warning is logged above 5 s",
+            self.vote_accounts_fetch_seconds.clone(),
         );
     }
 
@@ -368,14 +376,31 @@ impl Metrics {
                     .map(|(_, schedule)| schedule)
                     .unwrap_or(&empty_schedule);
 
-                // Fetch vote accounts before the reference slot. At 200 ms per slot the bank can
-                // advance during getVoteAccounts, so a slot fetched first can be older than the
-                // response's lastVote.
+                // The vote/root distances are computed inside this response, so they do not
+                // depend on how long it takes. The call is timed because a slow one is otherwise
+                // invisible until it hits the client timeout.
                 let vote_accounts = if epoch_info.is_some() {
-                    match client.get_vote_accounts(delinquent_slot_distance).await {
-                        Ok(status) => Some(status),
+                    let started = std::time::Instant::now();
+                    let result = client.get_vote_accounts(delinquent_slot_distance).await;
+                    let elapsed = started.elapsed();
+                    self.set_vote_accounts_fetch_seconds(elapsed.as_secs_f64());
+                    match result {
+                        Ok(status) => {
+                            if elapsed > SLOW_VOTE_ACCOUNTS_FETCH {
+                                warn!(
+                                    "getVoteAccounts took {:.2} s (warning threshold {} s)",
+                                    elapsed.as_secs_f64(),
+                                    SLOW_VOTE_ACCOUNTS_FETCH.as_secs()
+                                );
+                            }
+                            Some(status)
+                        }
                         Err(e) => {
-                            error!("Error fetching vote accounts: {}", e);
+                            error!(
+                                "Error fetching vote accounts after {:.2} s: {}",
+                                elapsed.as_secs_f64(),
+                                e
+                            );
                             None
                         }
                     }
@@ -400,12 +425,8 @@ impl Metrics {
                 if let (Some(status), Some(current_slot), Some((epoch, _))) =
                     (vote_accounts, slot, epoch_info)
                 {
-                    let analysis = vote_accounts::analyze(
-                        &status,
-                        &self.vote_account,
-                        epoch as u64,
-                        current_slot,
-                    );
+                    let analysis =
+                        vote_accounts::analyze(&status, &self.vote_account, epoch as u64);
                     self.set_vote_account_analysis(&analysis);
                     reward_rate = reward_window.push(
                         unix_time_secs(),
@@ -429,6 +450,10 @@ impl Metrics {
                             rate_fallback_logged_epoch = Some(epoch as u64);
                         }
                     }
+                } else {
+                    // No snapshot was analysed this iteration: an absent distance is better
+                    // than the previous value frozen for as long as the RPC keeps failing.
+                    self.clear_vote_distances();
                 }
 
                 if let Some(epoch_info) = epoch_info {
@@ -679,6 +704,18 @@ impl Metrics {
         self.set_or_remove_f64(&self.epoch_credits_percentile, analysis.credits_percentile);
     }
 
+    /// Drop the vote/root distance samples. Called when an iteration could not analyse a
+    /// vote-accounts snapshot, so the gauges go absent instead of keeping a stale value.
+    /// The other vote-account gauges keep their last value: alerts rely on their presence.
+    pub fn clear_vote_distances(&self) {
+        self.set_or_remove_i64(&self.vote_distance_slots, None);
+        self.set_or_remove_i64(&self.root_distance_slots, None);
+    }
+
+    pub fn set_vote_accounts_fetch_seconds(&self, seconds: f64) {
+        self.set_or_remove_f64(&self.vote_accounts_fetch_seconds, Some(seconds));
+    }
+
     /// Export the windowed reward rate, or drop both samples while the window is not ready.
     pub fn set_reward_rate(&self, rate: Option<&RewardRate>) {
         self.set_or_remove_f64(&self.epoch_credits_rate_ratio, rate.map(|r| r.ratio));
@@ -771,6 +808,9 @@ impl Metrics {
         labels
     }
 }
+
+/// A `getVoteAccounts` call slower than this is logged as a warning.
+const SLOW_VOTE_ACCOUNTS_FETCH: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn unix_time_secs() -> u64 {
     std::time::SystemTime::now()
@@ -881,10 +921,11 @@ mod tests {
         metrics.set_last_block_rewards(11_111);
         metrics.set_slot_time_ms(200);
         metrics.set_bls_pubkey_registered(true);
+        metrics.set_vote_accounts_fetch_seconds(1.25);
         metrics.set_vote_account_analysis(&VoteAccountAnalysis {
             voting_status: 1,
-            vote_distance_slots: Some(3),
-            root_distance_slots: Some(35),
+            vote_distance_slots: Some(2),
+            root_distance_slots: Some(2),
             epoch_credits: 1_000,
             vote_account_epoch: Some(1070),
             activated_stake: 100_000,
@@ -959,6 +1000,48 @@ mod tests {
             "solana_rate_reference_accounts{",
         ] {
             assert!(!body.contains(absent), "{absent} should be absent:\n{body}");
+        }
+    }
+
+    /// A failed vote-accounts fetch must not leave the last distances exported; the gauges
+    /// that alerts expect to be present keep their last value.
+    #[tokio::test]
+    async fn failed_vote_accounts_fetch_removes_the_distance_samples() {
+        let metrics = fixture_metrics();
+        metrics.set_vote_account_analysis(&VoteAccountAnalysis {
+            voting_status: 1,
+            vote_distance_slots: Some(22),
+            root_distance_slots: Some(22),
+            epoch_credits: 1_000,
+            vote_account_epoch: Some(1070),
+            activated_stake: 100_000,
+            credits_per_stake: Some(0.01),
+            cluster_median_credits_per_stake: Some(0.0105),
+            credits_per_stake_ratio: Some(0.95),
+            credits_percentile: Some(40.0),
+            vote_credit_rank: 2,
+        });
+        let body = render(&metrics).await;
+        assert!(body.contains("solana_vote_distance_slots{"), "{body}");
+        assert!(body.contains("solana_root_distance_slots{"), "{body}");
+
+        metrics.clear_vote_distances();
+
+        let body = render(&metrics).await;
+        for absent in ["solana_vote_distance_slots{", "solana_root_distance_slots{"] {
+            assert!(!body.contains(absent), "{absent} should be absent:\n{body}");
+        }
+        for present in [
+            "solana_voting_status{",
+            "solana_epoch_credits{",
+            "solana_epoch_credits_per_stake_ratio{",
+            "solana_epoch_credits_percentile{",
+            "solana_vote_account_epoch{",
+        ] {
+            assert!(
+                body.contains(present),
+                "{present} should be present:\n{body}"
+            );
         }
     }
 }
