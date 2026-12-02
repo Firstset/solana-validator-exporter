@@ -116,14 +116,15 @@ All metrics are gauges and carry the labels described in the next section.
 | `solana_epoch_progress` | Progress through the epoch, in basis points (0-10000). |
 | `solana_slot_time_ms` | Average slot time measured from the last 60 performance samples. Every slot/time conversion in the exporter uses this value; when the samples contain no slots it falls back to 200 ms and logs a warning. |
 | `solana_usd_price` | SOL/USD price from Kraken, multiplied by 1e5. |
+| `solana_exporter_vote_accounts_fetch_seconds` | Duration of the last `getVoteAccounts` call in seconds, whether it succeeded or failed. The exporter also logs a warning when a successful call takes longer than 5 s. The vote/root distances are not affected by this duration; it is exported to make a slow RPC node visible. |
 
 ### Validator state
 
 | Metric | Description |
 | --- | --- |
 | `solana_voting_status` | 1 when the vote account is current, 0 when delinquent (see `delinquency_seconds`), -1 when not found in the RPC response. |
-| `solana_vote_distance_slots` | Current slot minus the vote account's `lastVote`. Taken from the same RPC node in the same loop iteration as `solana_slot`, so alerting thresholds can be chosen in Grafana without an exporter release. |
-| `solana_root_distance_slots` | Current slot minus the vote account's `rootSlot`, same source as above. |
+| `solana_vote_distance_slots` | Slots the vote account's `lastVote` is behind the highest `lastVote` among the staked accounts in the `current` list of the same `getVoteAccounts` response, clamped at 0. Both values come from one response, so the result does not depend on RPC latency. 0 means voting with the leading validators. Absent when the account is not in the response, when no current account is staked, or when the vote accounts could not be fetched in the last iteration. A healthy mainnet validator reads 0-2 (measured over 33 minutes against the public RPC on 2026-12-02: 0 in 56 of 64 iterations, never above 2). |
+| `solana_root_distance_slots` | Same for `rootSlot`: slots behind the highest `rootSlot` among staked current accounts. Absent under the same conditions. Healthy range on mainnet is also 0-2 from the same measurement. |
 | `solana_vote_account_epoch` | Epoch of the newest usable `epochCredits` entry. It lags `solana_epoch` when the vote account or the RPC node is stale. |
 | `solana_bls_pubkey_registered` | 1 when the vote account's state contains a BLS pubkey (`blsPubkeyCompressed`), else 0. Admission to the Alpenglow validator set requires it. Polled once per epoch; 0 with a one-time warning when the RPC node does not report the field. |
 | `solana_stake{stake_type=...}` | Stake delegated to the vote account, in lamports, by `activated`, `activating`, `deactivating`, `locked`, and account counts `activated_accounts`, `activating_accounts`, `deactivating_accounts`. |
